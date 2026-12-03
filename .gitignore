@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+
+# Environment variables & local TLS keys
+.env
+.env.*
+ssl/
+*.pem
+
+# Logs & runtime uploads
+*.log
+uploads/
