@@ -2,13 +2,10 @@ import 'dotenv/config';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import cors from 'cors';
-import fs from "fs";
-import https from "https";
 // import dotenv from 'dotenv'; // Removed since we use 'dotenv/config'
 import { connectDB } from './configs/db.js';
 import userRouter from './routes/userRoute.js';
 import sellerRouter from './routes/sellerRoute.js';
-import connectCloudinary from './configs/cloudinary.js';
 import productRouter from './routes/productRoute.js';
 import cartRouter from './routes/cartRoute.js';
 import addressRouter from './routes/addressRoute.js';
@@ -30,9 +27,8 @@ const host =
   process.env.HOST ||
   (process.env.RENDER || process.env.NODE_ENV === 'production' ? '0.0.0.0' : 'localhost');
 
-// Connect to Database
+// Connect to Supabase Database
 connectDB();
-connectCloudinary();
 
 // Middleware
 const allowedOrigins = [
