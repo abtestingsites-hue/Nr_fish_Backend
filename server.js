@@ -26,20 +26,38 @@ import chatRouter from './routes/chatRoute.js';
 
 const app = express();
 const port = process.env.PORT || 4000;
-const host = process.env.HOST || 'localhost';
+const host =
+  process.env.HOST ||
+  (process.env.RENDER || process.env.NODE_ENV === 'production' ? '0.0.0.0' : 'localhost');
 
 // Connect to Database
 connectDB();
 connectCloudinary();
 
 // Middleware
+const allowedOrigins = [
+  'http://localhost:5173',
+  'http://localhost:5174',
+  ...(process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',').map((u) => u.trim()).filter(Boolean) : []),
+];
+
 app.use(express.json());
 app.use(cookieParser());
 app.use(cors({
-  origin: ['http://localhost:5173', 'http://localhost:5174'],
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.onrender.com') || origin.endsWith('.vercel.app')) {
+      return callback(null, true);
+    }
+    return callback(new Error('Not allowed by CORS'));
+  },
   credentials: true
 }));
 app.use('/uploads', express.static('uploads'));
+
+// Health Check Route (Render & uptime checks)
+app.get('/', (req, res) => {
+  res.json({ success: true, message: 'NR Fish Market API Running' });
+});
 
 // API Routes
 app.use('/api/user', userRouter);

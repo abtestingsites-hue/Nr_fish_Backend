@@ -1,6 +1,10 @@
-// MUST be first — forces IPv4 (Render does not support IPv6)
+// MUST be first — prefers IPv4 when available (Render does not support outbound IPv6)
 import dns from 'dns';
+import net from 'net';
 dns.setDefaultResultOrder('ipv4first');
+if (typeof net.setDefaultAutoSelectFamily === 'function') {
+  net.setDefaultAutoSelectFamily(false);
+}
 
 import 'dotenv/config';
 import { Pool } from 'pg';
