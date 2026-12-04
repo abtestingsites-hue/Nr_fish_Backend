@@ -5,6 +5,7 @@ import {
   togglePartnerStatus,
   assignOrder,
   loginPartner,
+  googleLoginPartner,
   verifyLogin,
   getAssignedOrders,
   updateDeliveryStatus,
@@ -32,6 +33,7 @@ deliveryRouter.put('/admin/update', authSeller, updatePartnerDetails);
 
 // --- Partner Auth ---
 deliveryRouter.post('/login', loginPartner);
+deliveryRouter.post('/google-login', googleLoginPartner);
 deliveryRouter.post('/login-verify', verifyLogin);
 
 // --- Partner Workflow (Protected) ---

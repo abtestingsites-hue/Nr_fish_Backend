@@ -1,13 +1,33 @@
 import { pool } from "../configs/db.js"
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import { verifyGoogleIdToken } from "../utils/googleAuth.js";
+
+let userPolicyColsReady = false;
+async function ensureUserPolicyColumns() {
+  if (userPolicyColsReady) return;
+  await pool.query(`
+    ALTER TABLE users
+    ADD COLUMN IF NOT EXISTS accepted_terms BOOLEAN DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS accepted_terms_at TIMESTAMPTZ;
+  `);
+  userPolicyColsReady = true;
+}
 
 export async function register(req, res) {
   try {
-    const { name, email, mobile, password } = req.body;
+    await ensureUserPolicyColumns();
+    const { name, email, mobile, password, acceptedPolicies } = req.body;
 
     if (!name || !email || !mobile || !password) {
       return res.json({ success: false, message: "Missing Details" });
+    }
+
+    if (acceptedPolicies !== true) {
+      return res.status(400).json({
+        success: false,
+        message: "You must read and accept all Terms, Cancellation Policy, and Customer Obligations to create an account."
+      });
     }
 
     // Check if user already exists (Email OR Mobile)
@@ -29,9 +49,9 @@ export async function register(req, res) {
     // Hash password
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    // Insert user into database
+    // Insert user into database with policy acceptance timestamp
     const newUser = await pool.query(
-      "INSERT INTO users (name, email, mobile, password) VALUES ($1, $2, $3, $4) RETURNING id, name, email, mobile",
+      "INSERT INTO users (name, email, mobile, password, accepted_terms, accepted_terms_at) VALUES ($1, $2, $3, $4, TRUE, NOW()) RETURNING id, name, email, mobile, accepted_terms, accepted_terms_at",
       [name, email, mobile, hashedPassword]
     );
 
@@ -59,7 +79,6 @@ export async function register(req, res) {
     res.json({ success: false, message: error.message });
   }
 }
-
 
 export async function login(req, res) {
   try {
@@ -205,5 +224,56 @@ export async function updateUserProfile(req, res) {
   } catch (error) {
     console.error(error.message);
     res.json({ success: false, message: error.message });
+  }
+}
+
+// Google OAuth Sign-In / Sign-Up : /api/user/google-login
+export async function googleUserAuth(req, res) {
+  try {
+    await ensureUserPolicyColumns();
+    const { credential, acceptedPolicies } = req.body;
+    const googleUser = await verifyGoogleIdToken(credential);
+
+    const existing = await pool.query(
+      "SELECT id, name, email, mobile FROM users WHERE LOWER(email) = LOWER($1)",
+      [googleUser.email]
+    );
+
+    let user;
+    if (existing.rows.length > 0) {
+      user = existing.rows[0];
+    } else {
+      if (acceptedPolicies === false) {
+        return res.status(400).json({
+          success: false,
+          message: "Please accept Terms, Cancellation Policy, and Customer Obligations before creating an account."
+        });
+      }
+
+      const randomSecret = `google_${googleUser.googleId}_${Date.now()}`;
+      const hashedPassword = await bcrypt.hash(randomSecret, 10);
+      const inserted = await pool.query(
+        "INSERT INTO users (name, email, password, accepted_terms, accepted_terms_at) VALUES ($1, $2, $3, TRUE, NOW()) RETURNING id, name, email, mobile",
+        [googleUser.name, googleUser.email, hashedPassword]
+      );
+      user = inserted.rows[0];
+    }
+
+    const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: "7d" });
+    res.cookie("token", token, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === "production",
+      sameSite: process.env.NODE_ENV === "production" ? "none" : "strict",
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+
+    return res.json({
+      success: true,
+      message: "Signed in with Google",
+      user: { id: user.id, name: user.name, email: user.email, mobile: user.mobile },
+    });
+  } catch (error) {
+    console.error("Google User Auth Error:", error.message);
+    return res.status(401).json({ success: false, message: error.message || "Google authentication failed" });
   }
 }

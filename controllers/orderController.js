@@ -57,8 +57,17 @@ export async function placeOrder(req, res) {
         }
 
         // Determine Payment Type
-        // We strongly prefer 'cashfree' but support 'Online' as a generic type if needed by frontend
+        // Scheduled delivery strictly allows Online Payment only (no COD)
+        const isScheduledSlot =
+            typeof deliverySlot === 'string' &&
+            deliverySlot.toLowerCase().includes('scheduled');
         const isOnline = paymentMethod === 'cashfree' || paymentMethod === 'Online';
+        if (isScheduledSlot && !isOnline) {
+            return res.status(400).json({
+                success: false,
+                message: "Scheduled delivery accepts Online Payment only. Cash on Delivery is not available for scheduled orders."
+            });
+        }
         const paymentType = isOnline ? 'Online' : 'COD';
 
         const orderStatus = paymentType === 'COD' ? 'Order Placed' : 'Payment Pending';
@@ -467,10 +476,14 @@ export async function updateStatus(req, res) {
         // Dispatch SMS & WhatsApp notifications for customer order lifecycle
         if (status === 'Order Confirmed') {
             notifyCustomerOrderEvent({ orderId, eventType: 'ORDER_CONFIRMED' }).catch(() => {});
-        } else if (status === 'Out for Delivery' || status === 'Shipping') {
+        } else if (status === 'Packed') {
+            notifyCustomerOrderEvent({ orderId, eventType: 'ORDER_PACKED' }).catch(() => {});
+        } else if (status === 'Out for Delivery' || status === 'Shipping' || status === 'Shipped') {
             notifyCustomerOrderEvent({ orderId, eventType: 'ORDER_SHIPPED' }).catch(() => {});
         } else if (status === 'Destination Reached') {
             notifyCustomerOrderEvent({ orderId, eventType: 'REACHED_LOCATION' }).catch(() => {});
+        } else if (status === 'Cancelled') {
+            notifyCustomerOrderEvent({ orderId, eventType: 'ORDER_CANCELLED' }).catch(() => {});
         } else if (status === 'Delivered') {
             notifyCustomerOrderEvent({ orderId, eventType: 'ORDER_DELIVERED' }).catch(() => {});
             schedulePostDeliveryFeedback({ orderId });
@@ -488,12 +501,120 @@ export async function updateStatus(req, res) {
     }
 }
 
+let cancelColumnsReady = false;
+async function ensureOrderCancelColumns() {
+    if (cancelColumnsReady) return;
+    await pool.query(`
+        ALTER TABLE orders
+        ADD COLUMN IF NOT EXISTS refund_amount NUMERIC DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS cancellation_reason TEXT,
+        ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMPTZ;
+    `);
+    cancelColumnsReady = true;
+}
+
+function parseScheduledSlotTimestamp(deliverySlot) {
+    if (!deliverySlot || typeof deliverySlot !== 'string') return null;
+    // Matches "Scheduled: YYYY-MM-DD at H:MM AM/PM"
+    const m = deliverySlot.match(/Scheduled:\s*(\d{4}-\d{2}-\d{2})\s+at\s+(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+    if (!m) return null;
+    const [, dateStr, hRaw, minStr, ampm] = m;
+    let h = parseInt(hRaw, 10);
+    if (ampm.toUpperCase() === 'PM' && h < 12) h += 12;
+    if (ampm.toUpperCase() === 'AM' && h === 12) h = 0;
+    const dt = new Date(`${dateStr}T${String(h).padStart(2, '0')}:${minStr}:00`);
+    return isNaN(dt.getTime()) ? null : dt;
+}
+
+// Cancel Order with Scheduled Refund Policy (POST /api/order/cancel)
+// >= 6 hrs before scheduled slot -> 100% full refund
+// >= 3 hrs and < 6 hrs before slot -> 50% half refund
+// < 3 hrs before slot -> cancellation blocked
+export async function cancelOrder(req, res) {
+    try {
+        await ensureOrderCancelColumns();
+        const userId = req.userId;
+        const { orderId, reason = 'Cancelled by customer' } = req.body;
+
+        if (!orderId) {
+            return res.status(400).json({ success: false, message: "Order ID is required" });
+        }
+
+        const orderRes = await pool.query(`SELECT * FROM orders WHERE id = $1 AND user_id = $2`, [orderId, userId]);
+        if (orderRes.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "Order not found" });
+        }
+
+        const order = orderRes.rows[0];
+        const curStatus = (order.status || '').toLowerCase();
+        if (order.is_delivered || curStatus.includes('delivered') || curStatus.includes('completed')) {
+            return res.status(400).json({ success: false, message: "Delivered orders cannot be cancelled." });
+        }
+        if (curStatus === 'cancelled') {
+            return res.status(400).json({ success: false, message: "Order is already cancelled." });
+        }
+
+        const scheduledAt = parseScheduledSlotTimestamp(order.delivery_slot);
+        if (!scheduledAt) {
+            return res.status(400).json({
+                success: false,
+                message: "Express / Immediate delivery orders are processed immediately and cannot be cancelled once placed."
+            });
+        }
+
+        const hoursBeforeSlot = (scheduledAt.getTime() - Date.now()) / (1000 * 60 * 60);
+        if (hoursBeforeSlot < 3) {
+            return res.status(400).json({
+                success: false,
+                message: "Scheduled orders cannot be cancelled within 3 hours of the delivery slot."
+            });
+        }
+
+        const totalPaid = Number(order.amount) || 0;
+        const refundPercent = hoursBeforeSlot >= 6 ? 100 : 50;
+        const refundAmount = order.is_paid
+            ? Math.round((totalPaid * refundPercent) / 100 * 100) / 100
+            : 0;
+
+        await pool.query(
+            `UPDATE orders
+             SET status = 'Cancelled',
+                 delivery_status = 'CANCELLED',
+                 delivery_live_status = 'Cancelled by customer',
+                 refund_amount = $1,
+                 cancellation_reason = $2,
+                 cancelled_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $3`,
+            [refundAmount, reason, orderId]
+        );
+
+        notifyCustomerOrderEvent({
+            orderId,
+            eventType: 'ORDER_CANCELLED',
+            extra: { refundAmount, refundPercent }
+        }).catch(() => {});
+
+        res.json({
+            success: true,
+            message: refundPercent === 100
+                ? `Scheduled order cancelled. Full refund (₹${refundAmount}) will be processed (cancelled >= 6 hrs before slot).`
+                : `Scheduled order cancelled. 50% refund (₹${refundAmount}) will be processed (cancelled 3–6 hrs before slot).`,
+            refundPercent,
+            refundAmount
+        });
+    } catch (error) {
+        console.error("Cancel Order Error:", error.message);
+        res.status(500).json({ success: false, message: error.message });
+    }
+}
+
 // Get SMS / WhatsApp notification logs for an order : /api/order/notifications/:orderId
 export async function getOrderNotifications(req, res) {
     try {
         const { orderId } = req.params;
-        const logs = await getOrderNotificationLogs(Number(orderId));
-        res.json({ success: true, notifications: logs });
+        const { notifications, scheduledAlerts } = await getOrderNotificationLogs(Number(orderId));
+        res.json({ success: true, notifications, scheduledAlerts });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }

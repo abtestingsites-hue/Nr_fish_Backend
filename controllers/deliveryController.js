@@ -7,6 +7,7 @@ import * as DeliveryPartnerModel from "../models/DeliveryPartner.js";
 import * as OTPModel from "../models/OTP.js";
 import { uploadToSupabase } from "../configs/supabaseStorage.js";
 import { notifyCustomerOrderEvent, schedulePostDeliveryFeedback } from "../utils/notificationService.js";
+import { verifyGoogleIdToken } from "../utils/googleAuth.js";
 
 let deliveryColsReady = false;
 async function ensureDeliveryVideoCols() {
@@ -25,7 +26,7 @@ async function ensureDeliveryVideoCols() {
 // Add a new Delivery Partner
 export const addPartner = async (req, res) => {
     try {
-        const { name, mobile, password, vehicle_no, license_no, proof_doc_url, photo_url } = req.body;
+        const { name, email, mobile, password, vehicle_no, license_no, proof_doc_url, photo_url } = req.body;
 
         // Check if exists
         const existing = await DeliveryPartnerModel.getPartnerByMobile(mobile);
@@ -37,7 +38,7 @@ export const addPartner = async (req, res) => {
         const password_hash = await bcrypt.hash(password, salt);
 
         const newPartner = await DeliveryPartnerModel.createPartner({
-            name, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url
+            name, email, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url
         });
 
         res.json({ success: true, message: "Partner added successfully", partner: newPartner });
@@ -86,10 +87,10 @@ export const deletePartner = async (req, res) => {
 // Update Partner Details
 export const updatePartnerDetails = async (req, res) => {
     try {
-        const { id, name, mobile, vehicle_no, license_no, photo_url, proof_doc_url } = req.body;
+        const { id, name, email, mobile, vehicle_no, license_no, photo_url, proof_doc_url } = req.body;
 
         const updatedPartner = await DeliveryPartnerModel.updatePartner(id, {
-            name, mobile, vehicle_no, license_no, photo_url, proof_doc_url
+            name, email, mobile, vehicle_no, license_no, photo_url, proof_doc_url
         });
 
         if (!updatedPartner) {
@@ -198,6 +199,36 @@ export const verifyLogin = async (req, res) => {
 
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// Delivery Partner Google OAuth Sign-In : /api/delivery/google-login
+export const googleLoginPartner = async (req, res) => {
+    try {
+        const { credential } = req.body;
+        const googleUser = await verifyGoogleIdToken(credential);
+
+        const partner = await DeliveryPartnerModel.getPartnerByEmail(googleUser.email);
+        if (!partner) {
+            return res.status(403).json({
+                success: false,
+                message: `No Delivery Partner account linked to ${googleUser.email}. Ask Admin to add this email to your partner profile.`
+            });
+        }
+
+        if (!partner.is_active) {
+            return res.status(403).json({ success: false, message: "Account is inactive. Contact Admin." });
+        }
+
+        const token = jwt.sign(
+            { id: partner.id, role: 'DELIVERY_PARTNER' },
+            process.env.JWT_SECRET,
+            { expiresIn: '7d' }
+        );
+
+        return res.json({ success: true, token, partner, message: "Signed in with Google" });
+    } catch (error) {
+        return res.status(401).json({ success: false, message: error.message || "Google sign-in failed" });
     }
 };
 

@@ -1,5 +1,16 @@
 import express from 'express'
-import { isSellerAuth, sellerLogin, sellerLogout, billingLogin, isBillingAuth, billingLogout } from '../controllers/sellerController.js';
+import {
+  isSellerAuth,
+  sellerLogin,
+  googleSellerLogin,
+  verifySeller2FA,
+  resendSeller2FA,
+  sellerLogout,
+  billingLogin,
+  googleBillingLogin,
+  isBillingAuth,
+  billingLogout
+} from '../controllers/sellerController.js';
 import authSeller, { authBilling } from '../middleware/authSeller.js';
 
 import { addDeliveryPartner, getDeliveryPartners, updatePartnerStatus, assignOrderToPartner } from '../controllers/adminController.js';
@@ -7,11 +18,15 @@ import { addDeliveryPartner, getDeliveryPartners, updatePartnerStatus, assignOrd
 const sellerRouter = express.Router();
 
 sellerRouter.post('/login', sellerLogin);
+sellerRouter.post('/google-login', googleSellerLogin);
+sellerRouter.post('/verify-2fa', verifySeller2FA);
+sellerRouter.post('/resend-2fa', resendSeller2FA);
 sellerRouter.get('/is-auth', authSeller, isSellerAuth);
 sellerRouter.get('/logout', sellerLogout);
 
 // Separate Billing Staff Auth Routes
 sellerRouter.post('/billing-login', billingLogin);
+sellerRouter.post('/billing-google-login', googleBillingLogin);
 sellerRouter.get('/billing-is-auth', authBilling, isBillingAuth);
 sellerRouter.get('/billing-logout', billingLogout);
 

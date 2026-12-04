@@ -1,14 +1,30 @@
 import { pool } from "../configs/db.js";
 
+let partnerEmailColReady = false;
+export async function ensurePartnerEmailColumn() {
+    if (partnerEmailColReady) return;
+    await pool.query(`ALTER TABLE delivery_partners ADD COLUMN IF NOT EXISTS email TEXT;`);
+    partnerEmailColReady = true;
+}
+
 // Create a new delivery partner
-export async function createPartner({ name, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url }) {
+export async function createPartner({ name, email = null, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url }) {
+    await ensurePartnerEmailColumn();
     const query = `
-        INSERT INTO delivery_partners (name, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        INSERT INTO delivery_partners (name, email, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING *;
     `;
-    const values = [name, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url];
+    const values = [name, email ? String(email).trim().toLowerCase() : null, mobile, password_hash, vehicle_no, license_no, proof_doc_url, photo_url];
     const result = await pool.query(query, values);
+    return result.rows[0];
+}
+
+// Get partner by email
+export async function getPartnerByEmail(email) {
+    await ensurePartnerEmailColumn();
+    const query = `SELECT * FROM delivery_partners WHERE LOWER(email) = LOWER($1) LIMIT 1`;
+    const result = await pool.query(query, [email]);
     return result.rows[0];
 }
 
@@ -86,12 +102,14 @@ export async function deletePartner(id) {
 }
 
 // Update Partner Details
-export async function updatePartner(id, { name, mobile, vehicle_no, license_no, photo_url, proof_doc_url, password_hash }) {
+export async function updatePartner(id, { name, email, mobile, vehicle_no, license_no, photo_url, proof_doc_url, password_hash }) {
+    await ensurePartnerEmailColumn();
     let query = `UPDATE delivery_partners SET updated_at = NOW()`;
     const values = [id];
     let paramIndex = 2;
 
     if (name) { query += `, name = $${paramIndex++}`; values.push(name); }
+    if (email !== undefined) { query += `, email = $${paramIndex++}`; values.push(email ? String(email).trim().toLowerCase() : null); }
     if (mobile) { query += `, mobile = $${paramIndex++}`; values.push(mobile); }
     if (vehicle_no) { query += `, vehicle_no = $${paramIndex++}`; values.push(vehicle_no); }
     if (license_no) { query += `, license_no = $${paramIndex++}`; values.push(license_no); }

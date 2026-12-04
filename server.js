@@ -42,7 +42,15 @@ app.use(express.json());
 app.use(cookieParser());
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin) || origin.endsWith('.onrender.com') || origin.endsWith('.vercel.app')) {
+    const isLocalOrigin =
+      !origin ||
+      /^https?:\/\/(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$/i.test(origin) ||
+      origin.endsWith('.devtunnels.ms') ||
+      origin.endsWith('.onrender.com') ||
+      origin.endsWith('.vercel.app') ||
+      allowedOrigins.includes(origin);
+
+    if (isLocalOrigin) {
       return callback(null, true);
     }
     return callback(new Error('Not allowed by CORS'));
