@@ -36,6 +36,7 @@ export async function uploadToSupabase(filePath, folder = 'uploads') {
   else if (ext === '.webp') contentType = 'image/webp';
   else if (ext === '.svg') contentType = 'image/svg+xml';
   else if (ext === '.avif') contentType = 'image/avif';
+  else if (ext === '.pdf') contentType = 'application/pdf';
   else if (ext === '.webm') contentType = 'video/webm';
   else if (ext === '.mp4') contentType = 'video/mp4';
   else if (ext === '.mov') contentType = 'video/quicktime';

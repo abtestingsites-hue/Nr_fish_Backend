@@ -6,6 +6,7 @@ import {
   assignOrder,
   loginPartner,
   googleLoginPartner,
+  registerPartner,
   verifyLogin,
   getAssignedOrders,
   updateDeliveryStatus,
@@ -34,6 +35,14 @@ deliveryRouter.put('/admin/update', authSeller, updatePartnerDetails);
 // --- Partner Auth ---
 deliveryRouter.post('/login', loginPartner);
 deliveryRouter.post('/google-login', googleLoginPartner);
+deliveryRouter.post(
+  '/register',
+  upload.fields([
+    { name: 'photo', maxCount: 1 },
+    { name: 'licenseDoc', maxCount: 1 },
+  ]),
+  registerPartner
+);
 deliveryRouter.post('/login-verify', verifyLogin);
 
 // --- Partner Workflow (Protected) ---

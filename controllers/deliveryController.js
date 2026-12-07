@@ -6,7 +6,8 @@ import path from "path";
 import * as DeliveryPartnerModel from "../models/DeliveryPartner.js";
 import * as OTPModel from "../models/OTP.js";
 import { uploadToSupabase } from "../configs/supabaseStorage.js";
-import { notifyCustomerOrderEvent, schedulePostDeliveryFeedback } from "../utils/notificationService.js";
+import { notifyCustomerOrderEvent, schedulePostDeliveryFeedback, sendCustomerLoginOtpSms } from "../utils/notificationService.js";
+import { sendCustomerLoginOtpEmail } from "../utils/sendEmail.js";
 import { verifyGoogleIdToken } from "../utils/googleAuth.js";
 
 let deliveryColsReady = false;
@@ -151,43 +152,143 @@ export const assignOrder = async (req, res) => {
 };
 
 
+// --- Helper: Upload partner photo / driver license reliably (Supabase + local static fallback) ---
+async function savePartnerDocument(file, req, prefix) {
+    if (!file) return '';
+    const ext = path.extname(file.originalname || file.path || '.jpg') || '.jpg';
+    let uploadPath = file.path;
+    if (!path.extname(uploadPath)) {
+        const renamed = `${uploadPath}${ext}`;
+        try {
+            fs.renameSync(uploadPath, renamed);
+            uploadPath = renamed;
+        } catch {}
+    }
+
+    try {
+        return await uploadToSupabase(uploadPath, 'delivery-partners');
+    } catch {
+        const destDir = path.join(process.cwd(), 'uploads', 'delivery-partners');
+        if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+        const destName = `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`;
+        const destPath = path.join(destDir, destName);
+        if (fs.existsSync(uploadPath)) {
+            fs.copyFileSync(uploadPath, destPath);
+            try { fs.unlinkSync(uploadPath); } catch {}
+        }
+        const hostBase = `${req.protocol}://${req.get('host')}`;
+        return `${hostBase}/uploads/delivery-partners/${destName}`;
+    }
+}
+
+const normalizeMobileDigits = (val = '') => {
+    const digits = String(val).replace(/\D/g, '');
+    return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
 // --- Partner Auth ---
 
-// Login (Step 1: Verify Creds -> Send OTP)
+// Login (Step 1: Verify Creds (Mobile OR Email) -> Send OTP)
 export const loginPartner = async (req, res) => {
     try {
-        const { mobile, password } = req.body;
+        const rawIdentifier = String(req.body.mobile ?? req.body.identifier ?? '').trim();
+        const { password } = req.body;
 
-        const partner = await DeliveryPartnerModel.getPartnerByMobile(mobile);
-        if (!partner) return res.json({ success: false, message: "Partner not found" });
+        if (!rawIdentifier || !password) {
+            return res.json({ success: false, message: "Mobile/email and password are required" });
+        }
+
+        const isEmail = rawIdentifier.includes('@');
+        const cleanMobile = isEmail ? '' : normalizeMobileDigits(rawIdentifier);
+        const partner = isEmail
+            ? await DeliveryPartnerModel.getPartnerByEmail(rawIdentifier)
+            : await DeliveryPartnerModel.getPartnerByMobile(cleanMobile || rawIdentifier);
+
+        if (!partner) return res.json({ success: false, message: "No partner account found. Click Create New Account to register." });
 
         if (!partner.is_active) return res.json({ success: false, message: "Account is inactive. Contact Admin." });
 
         const isMatch = await bcrypt.compare(password, partner.password_hash);
         if (!isMatch) return res.json({ success: false, message: "Invalid credentials" });
 
-        // Generate OTP
-        const otp = await OTPModel.createOTP({ mobile, purpose: 'LOGIN' });
+        // If created via mail ID and profile docs aren't complete yet, require profile completion first
+        if (!DeliveryPartnerModel.isPartnerProfileComplete(partner)) {
+            const onboardingToken = jwt.sign(
+                {
+                    email: partner.email || '',
+                    name: partner.name,
+                    partnerId: partner.id,
+                    purpose: 'DELIVERY_ONBOARDING',
+                },
+                process.env.JWT_SECRET,
+                { expiresIn: '30m' }
+            );
+            return res.json({
+                success: true,
+                requiresProfileCompletion: true,
+                onboardingToken,
+                partnerProfile: {
+                    name: partner.name,
+                    email: partner.email || '',
+                    mobile: partner.mobile || '',
+                    vehicle_no: partner.vehicle_no || '',
+                    vehicle_type: partner.vehicle_type || 'Bike / Scooter',
+                    license_no: partner.license_no || '',
+                },
+                message: "Please complete your partner profile (upload photo and driver's license) first."
+            });
+        }
 
-        // In production, send SMS here. For now return directly or log it.
-        console.log(`LOGIN OTP for ${mobile}: ${otp}`);
+        // Generate OTP and dispatch to Email (if signed in via email) or Mobile (if signed in via mobile)
+        if (isEmail && partner.email) {
+            const otp = await OTPModel.createOTP({ email: partner.email, channel: 'email', purpose: 'LOGIN' });
+            await sendCustomerLoginOtpEmail({ email: partner.email, name: partner.name, otp }).catch(() => {});
+            return res.json({
+                success: true,
+                channel: 'email',
+                identifier: partner.email,
+                message: `OTP sent to ${partner.email}`
+            });
+        }
 
-        res.json({ success: true, message: "OTP sent to mobile", logic_otp: otp });
+        const otpMobile = partner.mobile || cleanMobile;
+        const otp = await OTPModel.createOTP({ mobile: otpMobile, channel: 'mobile', purpose: 'LOGIN' });
+        await sendCustomerLoginOtpSms({ mobile: otpMobile, userId: partner.id, name: partner.name, otp }).catch(() => {});
+
+        res.json({
+            success: true,
+            channel: 'mobile',
+            identifier: otpMobile,
+            message: `OTP sent to ${otpMobile}`,
+        });
 
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 };
 
-// Verify Login OTP (Step 2: Verify OTP -> JWT)
+// Verify Login OTP (Step 2: Verify OTP (Email OR Mobile) -> JWT)
 export const verifyLogin = async (req, res) => {
     try {
-        const { mobile, otp } = req.body;
+        const rawIdentifier = String(req.body.identifier ?? req.body.mobile ?? '').trim();
+        const { otp } = req.body;
 
-        const isValid = await OTPModel.verifyOTP({ mobile, purpose: 'LOGIN', code: otp });
+        const isEmail = rawIdentifier.includes('@');
+        const cleanMobile = isEmail ? '' : normalizeMobileDigits(rawIdentifier);
+
+        const isValid = await OTPModel.verifyOTP({
+            email: isEmail ? rawIdentifier : null,
+            mobile: cleanMobile || null,
+            purpose: 'LOGIN',
+            code: otp
+        });
         if (!isValid) return res.json({ success: false, message: "Invalid or expired OTP" });
 
-        const partner = await DeliveryPartnerModel.getPartnerByMobile(mobile);
+        const partner = isEmail
+            ? await DeliveryPartnerModel.getPartnerByEmail(rawIdentifier)
+            : await DeliveryPartnerModel.getPartnerByMobile(cleanMobile || rawIdentifier);
+
+        if (!partner) return res.json({ success: false, message: "Partner account not found" });
 
         const token = jwt.sign(
             { id: partner.id, role: 'DELIVERY_PARTNER' },
@@ -202,22 +303,46 @@ export const verifyLogin = async (req, res) => {
     }
 };
 
-// Delivery Partner Google OAuth Sign-In : /api/delivery/google-login
+// Delivery Partner Google OAuth Sign-In / Onboarding : /api/delivery/google-login
 export const googleLoginPartner = async (req, res) => {
     try {
         const { credential } = req.body;
         const googleUser = await verifyGoogleIdToken(credential);
 
         const partner = await DeliveryPartnerModel.getPartnerByEmail(googleUser.email);
-        if (!partner) {
-            return res.status(403).json({
-                success: false,
-                message: `No Delivery Partner account linked to ${googleUser.email}. Ask Admin to add this email to your partner profile.`
-            });
+
+        if (partner && !partner.is_active) {
+            return res.status(403).json({ success: false, message: "Account is inactive. Contact Admin." });
         }
 
-        if (!partner.is_active) {
-            return res.status(403).json({ success: false, message: "Account is inactive. Contact Admin." });
+        // If new Google user OR existing partner has NOT completed required profile (photo + driver's license)
+        if (!partner || !DeliveryPartnerModel.isPartnerProfileComplete(partner)) {
+            const onboardingToken = jwt.sign(
+                {
+                    email: googleUser.email,
+                    name: partner?.name || googleUser.name,
+                    partnerId: partner?.id || null,
+                    purpose: 'DELIVERY_ONBOARDING',
+                },
+                process.env.JWT_SECRET,
+                { expiresIn: '30m' }
+            );
+
+            return res.json({
+                success: true,
+                requiresProfileCompletion: true,
+                onboardingToken,
+                googleUser: {
+                    name: partner?.name || googleUser.name,
+                    email: googleUser.email,
+                    picture: googleUser.picture || '',
+                    mobile: partner?.mobile || '',
+                    vehicle_no: partner?.vehicle_no || '',
+                    vehicle_type: partner?.vehicle_type || 'Bike / Scooter',
+                    license_no: partner?.license_no || '',
+                },
+                message: "Google Mail verified! Complete your partner profile (upload photo & driver's license) to continue."
+            });
         }
 
         const token = jwt.sign(
@@ -229,6 +354,141 @@ export const googleLoginPartner = async (req, res) => {
         return res.json({ success: true, token, partner, message: "Signed in with Google" });
     } catch (error) {
         return res.status(401).json({ success: false, message: error.message || "Google sign-in failed" });
+    }
+};
+
+// Delivery Partner Self-Registration / Complete Profile (supports Email Signup + Google Onboarding)
+// POST /api/delivery/register (multipart/form-data: photo, licenseDoc)
+export const registerPartner = async (req, res) => {
+    try {
+        await DeliveryPartnerModel.ensurePartnerEmailColumn();
+
+        const {
+            onboardingToken,
+            name: rawName,
+            email: rawEmail,
+            mobile: rawMobile,
+            password,
+            vehicle_no,
+            vehicle_type = 'Bike / Scooter',
+            license_no,
+        } = req.body;
+
+        let verifiedEmail = String(rawEmail || '').trim().toLowerCase();
+        let existingPartnerId = null;
+        let isGoogleOnboarding = false;
+
+        if (onboardingToken) {
+            let decoded;
+            try {
+                decoded = jwt.verify(onboardingToken, process.env.JWT_SECRET);
+            } catch {
+                return res.status(401).json({ success: false, message: "Onboarding session expired. Please verify your Google account again." });
+            }
+            if (decoded.purpose !== 'DELIVERY_ONBOARDING') {
+                return res.status(403).json({ success: false, message: "Invalid onboarding token." });
+            }
+            verifiedEmail = String(decoded.email || verifiedEmail).trim().toLowerCase();
+            existingPartnerId = decoded.partnerId || null;
+            isGoogleOnboarding = true;
+        }
+
+        const name = String(rawName || '').trim();
+        const mobile = normalizeMobileDigits(rawMobile || '');
+        const cleanVehicleNo = String(vehicle_no || '').trim().toUpperCase();
+        const cleanLicenseNo = String(license_no || '').trim().toUpperCase();
+
+        if (!name || !verifiedEmail || !verifiedEmail.includes('@')) {
+            return res.status(400).json({ success: false, message: "Full Name and a valid Email ID are required." });
+        }
+        if (mobile.length !== 10) {
+            return res.status(400).json({ success: false, message: "A valid 10-digit Mobile Number is required." });
+        }
+        if (!cleanVehicleNo || !cleanLicenseNo) {
+            return res.status(400).json({ success: false, message: "Vehicle Number and Driving License Number are required." });
+        }
+        if (!isGoogleOnboarding && (!password || String(password).length < 6)) {
+            return res.status(400).json({ success: false, message: "Password must be at least 6 characters." });
+        }
+
+        const photoFile = req.files?.photo?.[0];
+        const licenseFile = req.files?.licenseDoc?.[0];
+
+        if (!photoFile) {
+            return res.status(400).json({ success: false, message: "Please upload your Partner Profile Photo to complete your profile." });
+        }
+        if (!licenseFile) {
+            return res.status(400).json({ success: false, message: "Please upload your Driver's License photo/document to complete your profile." });
+        }
+
+        const existingByEmail = await DeliveryPartnerModel.getPartnerByEmail(verifiedEmail);
+        const existingByMobile = await DeliveryPartnerModel.getPartnerByMobile(mobile);
+
+        if (!isGoogleOnboarding && existingByEmail) {
+            return res.status(409).json({ success: false, message: "An account with this Email ID already exists. Please Sign In." });
+        }
+        if (existingByMobile && String(existingByMobile.id) !== String(existingPartnerId || existingByEmail?.id || '')) {
+            return res.status(409).json({ success: false, message: "This Mobile Number is already registered with another Delivery Partner." });
+        }
+
+        const photoUrl = await savePartnerDocument(photoFile, req, 'partner_photo');
+        const licenseUrl = await savePartnerDocument(licenseFile, req, 'driver_license');
+
+        let partner;
+        const targetId = existingPartnerId || existingByEmail?.id || null;
+
+        if (targetId && isGoogleOnboarding) {
+            const passwordHash = password && String(password).length >= 6
+                ? await bcrypt.hash(String(password), 10)
+                : undefined;
+            partner = await DeliveryPartnerModel.updatePartner(targetId, {
+                name,
+                email: verifiedEmail,
+                mobile,
+                vehicle_no: cleanVehicleNo,
+                vehicle_type,
+                license_no: cleanLicenseNo,
+                photo_url: photoUrl,
+                proof_doc_url: licenseUrl,
+                profile_completed: true,
+                ...(passwordHash ? { password_hash: passwordHash } : {}),
+            });
+        } else {
+            const rawSecret = isGoogleOnboarding
+                ? `google_partner_${verifiedEmail}_${Date.now()}`
+                : String(password);
+            const passwordHash = await bcrypt.hash(rawSecret, 10);
+            partner = await DeliveryPartnerModel.createPartner({
+                name,
+                email: verifiedEmail,
+                mobile,
+                password_hash: passwordHash,
+                vehicle_no: cleanVehicleNo,
+                vehicle_type,
+                license_no: cleanLicenseNo,
+                photo_url: photoUrl,
+                proof_doc_url: licenseUrl,
+                is_active: true,
+                is_verified: false,
+                profile_completed: true,
+            });
+        }
+
+        const token = jwt.sign(
+            { id: partner.id, role: 'DELIVERY_PARTNER' },
+            process.env.JWT_SECRET,
+            { expiresIn: '7d' }
+        );
+
+        return res.json({
+            success: true,
+            token,
+            partner,
+            message: "Partner account & profile completed! You are signed in."
+        });
+    } catch (error) {
+        console.error("Partner Register Error:", error);
+        return res.status(500).json({ success: false, message: error.message || "Failed to create delivery partner account" });
     }
 };
 
