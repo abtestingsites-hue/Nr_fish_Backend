@@ -481,17 +481,30 @@ export const registerPartner = async (req, res) => {
             });
         }
 
-        const token = jwt.sign(
-            { id: partner.id, role: 'DELIVERY_PARTNER' },
-            process.env.JWT_SECRET,
-            { expiresIn: '7d' }
-        );
+        // Require 6-digit Email Authentication OTP before issuing Delivery Partner JWT session
+        const otp = await OTPModel.createOTP({ email: partner.email, channel: 'email', purpose: 'LOGIN' });
+        const delivery = await sendCustomerLoginOtpEmail({
+            email: partner.email,
+            name: partner.name,
+            otp,
+        });
+        const isProdHost = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+        if (delivery?.sentVia === 'console-dev' && isProdHost) {
+            if (!targetId) {
+                await DeliveryPartnerModel.deletePartner(partner.id).catch(() => {});
+            }
+            return res.status(503).json({
+                success: false,
+                message: "Email OTP sender is not configured on backend server (add EMAIL_USER & EMAIL_PASS or RESEND_API_KEY in Render Environment)."
+            });
+        }
 
         return res.json({
             success: true,
-            token,
-            partner,
-            message: "Partner account & profile completed! You are signed in."
+            requiresOtp: true,
+            channel: 'email',
+            identifier: partner.email,
+            message: `Profile saved! Enter the 6-digit OTP sent to ${partner.email} to verify & sign in.`
         });
     } catch (error) {
         console.error("Partner Register Error:", error);

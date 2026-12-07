@@ -59,19 +59,21 @@ export async function register(req, res) {
 
     const user = newUser.rows[0];
 
-    // Create JWT token
-    const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, {
-      expiresIn: "7d",
-    });
-
-    // Set cookie
-    res.cookie("token", token, getAuthCookieOptions());
-
-    return res.json({
-      success: true, message: "Registered successfully",
-      token,
-      user: { id: user.id, email: user.email, name: user.name, mobile: user.mobile },
-    });
+    // Enforce 6-digit Email Authentication OTP before issuing session token
+    try {
+      const dispatchInfo = await dispatchCustomerLoginOtp({ user, preferEmail: true });
+      return res.json({
+        success: true,
+        requiresOtp: true,
+        ...dispatchInfo,
+      });
+    } catch (otpError) {
+      await pool.query("DELETE FROM users WHERE id = $1", [user.id]).catch(() => {});
+      return res.status(503).json({
+        success: false,
+        message: otpError.message || "Failed to send 6-digit verification OTP to your Mail ID.",
+      });
+    }
   } catch (error) {
     console.error(error.message);
     res.json({ success: false, message: error.message });
