@@ -1,12 +1,12 @@
+const PUBLIC_GOOGLE_CLIENT_ID =
+  '783130332417-1v7m36inj0hab65p6qg2g0624sr7he71.apps.googleusercontent.com';
+
 export async function verifyGoogleIdToken(credential) {
   if (!credential) {
     throw new Error('Google credential token is required.');
   }
 
-  const clientId = process.env.GOOGLE_CLIENT_ID;
-  if (!clientId) {
-    throw new Error('GOOGLE_CLIENT_ID is not configured on the server.');
-  }
+  const clientId = process.env.GOOGLE_CLIENT_ID || PUBLIC_GOOGLE_CLIENT_ID;
 
   const response = await fetch(
     `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
