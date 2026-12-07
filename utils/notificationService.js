@@ -357,6 +357,22 @@ export async function sendWhatsAppPaymentQrNotification({ order, phone, upiId, u
   return { log, phone: normalizedPhone, message, whatsappShareUrl };
 }
 
+export async function sendCustomerLoginOtpSms({ mobile, userId = null, name = 'Customer', otp }) {
+  const normalizedPhone = normalizePhone(mobile);
+  if (!normalizedPhone) return null;
+
+  const message = `Hi ${name}, your NR Fish Market login verification OTP is ${otp}. Valid for 5 minutes.`;
+  return dispatchChannel({
+    orderId: null,
+    userId,
+    phone: normalizedPhone,
+    channel: 'SMS',
+    eventType: 'CUSTOMER_LOGIN_OTP',
+    message,
+    trackingUrl: `${CLIENT_BASE_URL}/`
+  });
+}
+
 export function schedulePostDeliveryFeedback({ orderId, delayMs }) {
   const effectiveDelay = Number.isFinite(delayMs)
     ? delayMs

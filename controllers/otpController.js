@@ -1,7 +1,9 @@
 import { pool } from '../configs/db.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { notifyCustomerOrderEvent } from '../utils/notificationService.js';
+import { createOTP, verifyOTP } from '../models/OTP.js';
+import { sendCustomerLoginOtpEmail } from '../utils/sendEmail.js';
+import { notifyCustomerOrderEvent, sendCustomerLoginOtpSms } from '../utils/notificationService.js';
 
 // --- Helper Functions ---
 const generateOTP = () => {
@@ -9,79 +11,154 @@ const generateOTP = () => {
 };
 
 const sendSMS = async (mobile, message) => {
-    // Placeholder for actual SMS integration (e.g., Twilio, Fast2SMS)
     console.log(`[SMS MOCK] To: ${mobile} | Message: ${message}`);
+};
+
+const normalizeMobile = (val = '') => {
+    const digits = String(val).replace(/\D/g, '');
+    return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+export const maskEmail = (email = '') => {
+    const [local, domain] = String(email).split('@');
+    if (!local || !domain) return email;
+    const visible = local.slice(0, Math.min(2, local.length));
+    return `${visible}${'*'.repeat(Math.max(2, local.length - visible.length))}@${domain}`;
+};
+
+export const maskMobile = (mobile = '') => {
+    const clean = normalizeMobile(mobile);
+    if (clean.length < 4) return clean;
+    return `${'*'.repeat(clean.length - 4)}${clean.slice(-4)}`;
+};
+
+// --- Shared Customer Login OTP Dispatcher (Email OR Mobile) ---
+export const dispatchCustomerLoginOtp = async ({ user, preferEmail }) => {
+    if (preferEmail) {
+        if (!user.email) {
+            throw new Error("No email address linked to this account.");
+        }
+        const otp = await createOTP({
+            email: user.email,
+            channel: 'email',
+            purpose: 'LOGIN',
+        });
+        await sendCustomerLoginOtpEmail({
+            email: user.email,
+            name: user.name,
+            otp,
+        });
+        return {
+            channel: 'email',
+            identifier: user.email,
+            destination: maskEmail(user.email),
+            message: `Authentication OTP sent to your email (${maskEmail(user.email)}).`,
+        };
+    }
+
+    const cleanMobile = normalizeMobile(user.mobile || '');
+    if (cleanMobile.length !== 10) {
+        throw new Error("No valid 10-digit mobile number linked to this account.");
+    }
+    const otp = await createOTP({
+        mobile: cleanMobile,
+        channel: 'mobile',
+        purpose: 'LOGIN',
+    });
+    await sendCustomerLoginOtpSms({
+        mobile: cleanMobile,
+        userId: user.id,
+        name: user.name,
+        otp,
+    });
+    return {
+        channel: 'mobile',
+        identifier: cleanMobile,
+        destination: maskMobile(cleanMobile),
+        message: `Authentication OTP sent to your mobile number (${maskMobile(cleanMobile)}).`,
+    };
 };
 
 // --- Login OTP Logic ---
 
-// 1. Send Login OTP
+// 1. Send / Resend Login OTP (Auto-detects Email vs Mobile)
 export const sendLoginOTP = async (req, res) => {
     try {
-        const { mobile } = req.body;
+        const rawIdentifier = String(req.body.identifier ?? req.body.email ?? req.body.mobile ?? '').trim();
 
-        if (!mobile || mobile.length !== 10) {
-            return res.status(400).json({ success: false, message: "Invalid mobile number" });
+        if (!rawIdentifier) {
+            return res.status(400).json({ success: false, message: "Email or mobile number is required" });
         }
 
-        // Check if user exists
-        const userCheck = await pool.query('SELECT * FROM users WHERE mobile = $1', [mobile]);
-        if (userCheck.rows.length === 0) {
-            return res.status(404).json({ success: false, message: "No account found with this mobile number." });
+        const isEmail = rawIdentifier.includes('@');
+        let userResult;
+
+        if (isEmail) {
+            userResult = await pool.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [rawIdentifier]);
+        } else {
+            const cleanMobile = normalizeMobile(rawIdentifier);
+            if (cleanMobile.length !== 10) {
+                return res.status(400).json({ success: false, message: "Please enter a valid 10-digit mobile number or email ID" });
+            }
+            userResult = await pool.query('SELECT * FROM users WHERE mobile = $1 LIMIT 1', [cleanMobile]);
         }
 
-        const otp = generateOTP();
-        const otpHash = await bcrypt.hash(otp, 10);
-        const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes expiry
+        if (userResult.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "No account found with this email or mobile number." });
+        }
 
-        await pool.query(
-            `INSERT INTO otps (mobile, otp_hash, purpose, expires_at) VALUES ($1, $2, 'LOGIN', $3)`,
-            [mobile, otpHash, expiresAt]
-        );
+        const user = userResult.rows[0];
+        const dispatchInfo = await dispatchCustomerLoginOtp({ user, preferEmail: isEmail });
 
-        // Send OTP via SMS (Simulated)
-        await sendSMS(mobile, `Your Login OTP for NR Fish Market is ${otp}. Valid for 5 mins.`);
-
-        res.json({ success: true, message: "OTP sent successfully" });
+        return res.json({
+            success: true,
+            ...dispatchInfo,
+        });
 
     } catch (error) {
         console.error("Error sending OTP:", error);
-        res.status(500).json({ success: false, message: "Failed to send OTP" });
+        return res.status(500).json({ success: false, message: error.message || "Failed to send OTP" });
     }
 };
 
 
-// 2. Verify Login OTP
+// 2. Verify Login OTP (Auto-detects Email vs Mobile)
 export const verifyLoginOTP = async (req, res) => {
     try {
-        const { mobile, otp } = req.body;
+        const rawIdentifier = String(req.body.identifier ?? req.body.email ?? req.body.mobile ?? '').trim();
+        const otp = String(req.body.otp ?? '').trim();
 
-        if (!mobile || !otp) {
-            return res.status(400).json({ success: false, message: "Mobile and OTP are required" });
+        if (!rawIdentifier || !otp) {
+            return res.status(400).json({ success: false, message: "Email/mobile and OTP are required" });
         }
 
-        // Fetch valid OTP record
-        const otpRecord = await pool.query(
-            `SELECT * FROM otps WHERE mobile = $1 AND purpose = 'LOGIN' AND is_used = FALSE AND expires_at > NOW() ORDER BY created_at DESC LIMIT 1`,
-            [mobile]
-        );
+        const isEmail = rawIdentifier.includes('@');
+        const cleanMobile = isEmail ? null : normalizeMobile(rawIdentifier);
 
-        if (otpRecord.rows.length === 0) {
+        if (!isEmail && cleanMobile.length !== 10) {
+            return res.status(400).json({ success: false, message: "Invalid mobile number" });
+        }
+
+        const isValid = await verifyOTP({
+            email: isEmail ? rawIdentifier : null,
+            mobile: cleanMobile,
+            purpose: 'LOGIN',
+            code: otp,
+        });
+
+        if (!isValid) {
             return res.status(400).json({ success: false, message: "Invalid or expired OTP" });
         }
 
-        const validOTP = await bcrypt.compare(otp, otpRecord.rows[0].otp_hash);
+        // Login successful -> Fetch user & generate JWT cookie
+        const userResult = isEmail
+            ? await pool.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [rawIdentifier])
+            : await pool.query('SELECT * FROM users WHERE mobile = $1 LIMIT 1', [cleanMobile]);
 
-        if (!validOTP) {
-            return res.status(400).json({ success: false, message: "Incorrect OTP" });
+        if (userResult.rows.length === 0) {
+            return res.status(404).json({ success: false, message: "Account not found" });
         }
 
-        // Mark OTP as used
-        await pool.query('UPDATE otps SET is_used = TRUE WHERE id = $1', [otpRecord.rows[0].id]);
-
-        // Login successful -> Generate Token
-        // Get user details
-        const userResult = await pool.query('SELECT * FROM users WHERE mobile = $1', [mobile]);
         const user = userResult.rows[0];
 
         const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, {
@@ -91,11 +168,11 @@ export const verifyLoginOTP = async (req, res) => {
         res.cookie('token', token, {
             httpOnly: true,
             secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict',
+            sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
             maxAge: 7 * 24 * 60 * 60 * 1000,
         });
 
-        res.json({
+        return res.json({
             success: true,
             message: "Login successful",
             user: { name: user.name, email: user.email, mobile: user.mobile }
@@ -103,7 +180,7 @@ export const verifyLoginOTP = async (req, res) => {
 
     } catch (error) {
         console.error("Error verifying OTP:", error);
-        res.status(500).json({ success: false, message: "Verification failed" });
+        return res.status(500).json({ success: false, message: "Verification failed" });
     }
 };
 

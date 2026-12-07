@@ -2,6 +2,7 @@ import { pool } from "../configs/db.js"
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { verifyGoogleIdToken } from "../utils/googleAuth.js";
+import { dispatchCustomerLoginOtp } from "./otpController.js";
 
 let userPolicyColsReady = false;
 async function ensureUserPolicyColumns() {
@@ -82,25 +83,27 @@ export async function register(req, res) {
 
 export async function login(req, res) {
   try {
-    const { email, password } = req.body; // 'email' field can contain Email OR Mobile
+    const rawIdentifier = String(req.body.email ?? req.body.identifier ?? '').trim(); // Can contain Email OR Mobile
+    const { password } = req.body;
 
-    if (!email || !password) {
+    if (!rawIdentifier || !password) {
       return res.json({ success: false, message: 'Missing email/mobile or password' });
     }
 
     // Determine if input is Email or Mobile
-    const isEmail = email.includes('@');
+    const isEmail = rawIdentifier.includes('@');
 
     let query = '';
     let values = [];
 
     if (isEmail) {
-      query = 'SELECT * FROM users WHERE email = $1';
-      values = [email];
+      query = 'SELECT * FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1';
+      values = [rawIdentifier];
     } else {
-      // Assume Mobile Number
-      query = 'SELECT * FROM users WHERE mobile = $1';
-      values = [email]; // Using the input value as mobile
+      const digits = rawIdentifier.replace(/\D/g, '');
+      const cleanMobile = digits.length > 10 ? digits.slice(-10) : digits;
+      query = 'SELECT * FROM users WHERE mobile = $1 LIMIT 1';
+      values = [cleanMobile || rawIdentifier];
     }
 
     // Check if user exists
@@ -112,34 +115,30 @@ export async function login(req, res) {
 
     const user = result.rows[0];
 
+    if (!user.password) {
+      return res.json({
+        success: false,
+        message: 'This account uses Google Sign-In. Please click "Sign in with Google" above.',
+      });
+    }
+
     // Compare password
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
       return res.json({ success: false, message: 'Incorrect credentials. Please try again.' });
     }
 
-    // Create token
-    const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, {
-      expiresIn: '7d',
-    });
+    // Step 2 Verification: Send 6-digit OTP to Email ID (if logged in via email) or Mobile Number (if logged in via mobile)
+    const dispatchInfo = await dispatchCustomerLoginOtp({ user, preferEmail: isEmail });
 
-    // Set cookie
-    res.cookie('token', token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-    });
-
-    // Return success
     return res.json({
       success: true,
-      message: 'Login successful',
-      user: { name: user.name, email: user.email, mobile: user.mobile },
+      requiresOtp: true,
+      ...dispatchInfo,
     });
   } catch (error) {
     console.error(error.message);
-    return res.status(500).json({ success: false, message: 'Server error' });
+    return res.status(500).json({ success: false, message: error.message || 'Server error' });
   }
 }
 
