@@ -1,8 +1,12 @@
 import jwt from "jsonwebtoken";
 import { isAuthorizedAdminEmail } from "../utils/googleAuth.js";
+import { extractBearerToken } from "../utils/authToken.js";
 
 async function authSeller(req, res, next) {
-    const { sellerToken } = req.cookies;
+    const sellerToken =
+        req.cookies?.sellerToken ||
+        req.headers?.['x-seller-token'] ||
+        extractBearerToken(req);
 
     if (!sellerToken) {
         return res.json({ success: false, message: 'Not Authorized' });
@@ -21,8 +25,12 @@ async function authSeller(req, res, next) {
 }
 
 export async function authBilling(req, res, next) {
-    const { billingToken, sellerToken } = req.cookies;
-    const token = billingToken || sellerToken;
+    const token =
+        req.cookies?.billingToken ||
+        req.headers?.['x-billing-token'] ||
+        req.cookies?.sellerToken ||
+        req.headers?.['x-seller-token'] ||
+        extractBearerToken(req);
 
     if (!token) {
         return res.json({ success: false, message: 'Not Authorized' });

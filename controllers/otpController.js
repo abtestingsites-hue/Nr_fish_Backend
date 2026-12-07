@@ -3,6 +3,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { createOTP, verifyOTP } from '../models/OTP.js';
 import { sendCustomerLoginOtpEmail } from '../utils/sendEmail.js';
+import { getAuthCookieOptions } from '../utils/authToken.js';
 import { notifyCustomerOrderEvent, sendCustomerLoginOtpSms } from '../utils/notificationService.js';
 
 // --- Helper Functions ---
@@ -165,17 +166,13 @@ export const verifyLoginOTP = async (req, res) => {
             expiresIn: '7d',
         });
 
-        res.cookie('token', token, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-            maxAge: 7 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie('token', token, getAuthCookieOptions());
 
         return res.json({
             success: true,
             message: "Login successful",
-            user: { name: user.name, email: user.email, mobile: user.mobile }
+            token,
+            user: { id: user.id, name: user.name, email: user.email, mobile: user.mobile }
         });
 
     } catch (error) {

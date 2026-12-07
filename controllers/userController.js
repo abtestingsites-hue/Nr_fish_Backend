@@ -2,6 +2,7 @@ import { pool } from "../configs/db.js"
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { verifyGoogleIdToken } from "../utils/googleAuth.js";
+import { extractBearerToken, getAuthCookieOptions, getClearCookieOptions } from "../utils/authToken.js";
 import { dispatchCustomerLoginOtp } from "./otpController.js";
 
 let userPolicyColsReady = false;
@@ -64,16 +65,12 @@ export async function register(req, res) {
     });
 
     // Set cookie
-    res.cookie("token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "strict",
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-    });
+    res.cookie("token", token, getAuthCookieOptions());
 
     return res.json({
       success: true, message: "Registered successfully",
-      user: { email: user.email, name: user.name, mobile: user.mobile },
+      token,
+      user: { id: user.id, email: user.email, name: user.name, mobile: user.mobile },
     });
   } catch (error) {
     console.error(error.message);
@@ -147,17 +144,16 @@ export async function login(req, res) {
 
 export async function isAuth(req, res) {
   try {
-    const token = req.cookies.token;
+    const token = req.cookies?.token || extractBearerToken(req);
 
-    if (!token) {
+    if (!token && !req.userId) {
       return res.json({ success: false, message: 'Unauthorized: No token' });
     }
 
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const userId = decoded.id;
+    const userId = req.userId || jwt.verify(token, process.env.JWT_SECRET).id;
 
     const result = await pool.query(
-      'SELECT id, name, email, cart_items FROM users WHERE id = $1',
+      'SELECT id, name, email, mobile, cart_items FROM users WHERE id = $1',
       [userId]
     );
 
@@ -180,11 +176,7 @@ export async function isAuth(req, res) {
 // logout User : api/user/logout
 export async function logout(req, res) {
   try {
-    res.clearCookie('token', {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-    });
+    res.clearCookie('token', getClearCookieOptions());
 
     return res.json({ success: true, message: 'Logged Out' });
   } catch (error) {
@@ -259,16 +251,12 @@ export async function googleUserAuth(req, res) {
     }
 
     const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: "7d" });
-    res.cookie("token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "strict",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    res.cookie("token", token, getAuthCookieOptions());
 
     return res.json({
       success: true,
       message: "Signed in with Google",
+      token,
       user: { id: user.id, name: user.name, email: user.email, mobile: user.mobile },
     });
   } catch (error) {

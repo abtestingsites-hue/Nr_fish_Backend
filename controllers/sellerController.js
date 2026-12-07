@@ -7,6 +7,7 @@ import {
     isAuthorizedBillingEmail,
     verifyGoogleIdToken
 } from '../utils/googleAuth.js';
+import { getAuthCookieOptions, getClearCookieOptions } from '../utils/authToken.js';
 
 let admin2FATableReady = false;
 async function ensureAdmin2FATable() {
@@ -113,14 +114,9 @@ export async function verifySeller2FA(req, res) {
         await pool.query(`UPDATE admin_2fa_codes SET is_used = TRUE WHERE id = $1`, [record.id]);
 
         const token = jwt.sign({ email: decoded.email }, process.env.JWT_SECRET, { expiresIn: '7d' });
-        res.cookie('sellerToken', token, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-            maxAge: 7 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie('sellerToken', token, getAuthCookieOptions());
 
-        return res.json({ success: true, message: '2-Step Verification passed. Logged In!' });
+        return res.json({ success: true, sellerToken: token, message: '2-Step Verification passed. Logged In!' });
     } catch (error) {
         console.log(error.message);
         return res.status(500).json({ success: false, message: error.message });
@@ -200,14 +196,9 @@ export async function googleBillingLogin(req, res) {
         }
 
         const token = jwt.sign({ email: googleUser.email, role: 'BILLING' }, process.env.JWT_SECRET, { expiresIn: '7d' });
-        res.cookie('billingToken', token, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-            maxAge: 7 * 24 * 60 * 60 * 1000,
-        });
+        res.cookie('billingToken', token, getAuthCookieOptions());
 
-        return res.json({ success: true, message: 'Billing Portal Logged In via Google' });
+        return res.json({ success: true, billingToken: token, message: 'Billing Portal Logged In via Google' });
     } catch (error) {
         console.error('Billing Google Login Error:', error.message);
         return res.status(401).json({ success: false, message: error.message || 'Google login failed' });
@@ -229,11 +220,7 @@ export async function isSellerAuth(req, res) {
 
 export async function sellerLogout(req, res) {
     try {
-        res.clearCookie('sellerToken', {
-          httpOnly: true,
-          secure: process.env.NODE_ENV === 'production',
-          sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-        });
+        res.clearCookie('sellerToken', getClearCookieOptions());
     
         return res.json({ success: true, message: 'Seller Logged Out' });
       } catch (error) {
@@ -255,14 +242,9 @@ export async function billingLogin(req, res) {
         if (isValidBilling || isValidAdmin) {
             const token = jwt.sign({ email, role: 'BILLING' }, process.env.JWT_SECRET, { expiresIn: '7d' });
 
-            res.cookie('billingToken', token, {
-                httpOnly: true,
-                secure: process.env.NODE_ENV === 'production',
-                sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-                maxAge: 7 * 24 * 60 * 60 * 1000,
-            });
+            res.cookie('billingToken', token, getAuthCookieOptions());
 
-            return res.json({ success: true, message: 'Billing Portal Logged In' });
+            return res.json({ success: true, billingToken: token, message: 'Billing Portal Logged In' });
         }
 
         return res.json({ success: false, message: 'Invalid Billing Credentials' });
@@ -284,11 +266,7 @@ export async function isBillingAuth(req, res) {
 // Logout Billing : /api/seller/billing-logout
 export async function billingLogout(req, res) {
     try {
-        res.clearCookie('billingToken', {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'strict',
-        });
+        res.clearCookie('billingToken', getClearCookieOptions());
         return res.json({ success: true, message: 'Billing Logged Out' });
     } catch (error) {
         return res.json({ success: false, message: error.message });
