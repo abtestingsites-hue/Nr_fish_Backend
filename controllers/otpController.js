@@ -44,11 +44,17 @@ export const dispatchCustomerLoginOtp = async ({ user, preferEmail }) => {
             channel: 'email',
             purpose: 'LOGIN',
         });
-        await sendCustomerLoginOtpEmail({
+        const delivery = await sendCustomerLoginOtpEmail({
             email: user.email,
             name: user.name,
             otp,
         });
+        const isProdHost = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+        if (delivery?.sentVia === 'console-dev' && isProdHost) {
+            throw new Error(
+                "Email OTP sender is not configured on the backend server (missing EMAIL_USER / EMAIL_PASS or RESEND_API_KEY). Please sign in with Google or Mobile Number."
+            );
+        }
         return {
             channel: 'email',
             identifier: user.email,

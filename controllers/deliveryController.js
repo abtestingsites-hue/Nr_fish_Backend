@@ -242,7 +242,14 @@ export const loginPartner = async (req, res) => {
         // Generate OTP and dispatch to Email (if signed in via email) or Mobile (if signed in via mobile)
         if (isEmail && partner.email) {
             const otp = await OTPModel.createOTP({ email: partner.email, channel: 'email', purpose: 'LOGIN' });
-            await sendCustomerLoginOtpEmail({ email: partner.email, name: partner.name, otp }).catch(() => {});
+            const delivery = await sendCustomerLoginOtpEmail({ email: partner.email, name: partner.name, otp });
+            const isProdHost = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+            if (delivery?.sentVia === 'console-dev' && isProdHost) {
+                return res.status(503).json({
+                    success: false,
+                    message: "Email OTP sender is not configured on server (missing EMAIL_USER/EMAIL_PASS or RESEND_API_KEY). Sign in with Google or Mobile Number."
+                });
+            }
             return res.json({
                 success: true,
                 channel: 'email',
