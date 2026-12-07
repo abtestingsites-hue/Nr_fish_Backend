@@ -2,6 +2,8 @@ import 'dotenv/config';
 import cookieParser from 'cookie-parser';
 import express from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 // import dotenv from 'dotenv'; // Removed since we use 'dotenv/config'
 import { connectDB } from './configs/db.js';
 import userRouter from './routes/userRoute.js';
@@ -22,6 +24,8 @@ import chatRouter from './routes/chatRoute.js';
 
 
 const app = express();
+app.disable('x-powered-by');
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 const port = process.env.PORT || 4000;
 const host =
   process.env.HOST ||
@@ -59,6 +63,22 @@ app.use(cors({
 }));
 app.use('/uploads', express.static('uploads'));
 
+// Rate Limiter for Auth & OTP Routes (BUG-001)
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many authentication attempts. Please try again later.' },
+});
+app.use('/api/user/login', authLimiter);
+app.use('/api/user/login-otp-init', authLimiter);
+app.use('/api/user/login-otp-verify', authLimiter);
+app.use('/api/seller/login', authLimiter);
+app.use('/api/seller/verify-2fa', authLimiter);
+app.use('/api/delivery/login', authLimiter);
+app.use('/api/delivery/login-verify', authLimiter);
+
 // Health Check Route (Render & uptime checks)
 app.get('/', (req, res) => {
   res.json({ success: true, message: 'NR Fish Market API Running' });
@@ -80,8 +100,16 @@ app.use('/api/delivery', deliveryRouter);
 app.use('/api/upload', uploadRouter);
 app.use('/api/chat', chatRouter);
 
+// JSON 404 for unknown API routes (BUG-004)
+app.use('/api', (req, res) => {
+  res.status(404).json({ success: false, message: 'Route not found' });
+});
+
 // Global Error Handler
 app.use((err, req, res, next) => {
+  if (err?.message === 'Not allowed by CORS') {
+    return res.status(403).json({ success: false, message: 'Not allowed by CORS' });
+  }
   console.error("🔥 GLOBAL ERROR HANDLER:", err);
   res.status(500).json({ success: false, message: "Internal Server Error", error: err.message });
 });

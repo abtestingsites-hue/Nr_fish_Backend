@@ -5,7 +5,7 @@ async function authUser(req, res, next) {
     const token = req.cookies?.token || extractBearerToken(req);
 
     if (!token) {
-      return res.json({ success: false, message: 'Not Authorized' });
+      return res.status(401).json({ success: false, message: 'Not Authorized' });
     }
 
     try {
@@ -14,10 +14,10 @@ async function authUser(req, res, next) {
         req.userId = decoded.id;
         next();
       } else {
-        return res.json({ success: false, message: 'Not Authorized' });
+        return res.status(401).json({ success: false, message: 'Not Authorized' });
       }
     } catch (error) {
-      return res.json({ success: false, message: error.message });
+      return res.status(401).json({ success: false, message: error.message });
     }
   }
 
